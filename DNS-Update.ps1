@@ -1,18 +1,23 @@
 # Update DNS Record for domain after public IP change
-
 param (
     [switch]$ipcheck
-);
+)
 
 # Config-File
 $configPath = "$PSScriptRoot\Config\config.json"
 
 if (-not (Test-Path $configPath)) {
-    Write-Error "Config-Datei missing"
+    Write-Error "Config-Datei missing at path: $configPath"
     exit 1
 }
 
-$Config = Get-Content $configPath -Raw | ConvertFrom-Json
+try {
+    $Config = Get-Content $configPath -Raw -ErrorAction Stop | ConvertFrom-Json
+}
+catch {
+    Write-Error "Failed to parse Config JSON: $_"
+    exit 1
+}
 
 # Get Public IP of host if -ipcheck is set
 if ($ipcheck) {
@@ -21,43 +26,60 @@ if ($ipcheck) {
         $Config.NewIP = $PublicIP.ip
     }
     catch {
-        Write-Error "Could not retrieve Public IP."
+        Write-Error "Could not retrieve Public IP. Error: $_"
         exit 4
     }
 }
 
-# Insert ZONE_ID
-$Config.Records_URI = $Config.Records_URI -replace '{ZONE_ID}', $Config.ZONE_ID
-$Config.Update_URI = $Config.Update_URI -replace '{ZONE_ID}', $Config.ZONE_ID
+# Ensure we actually have an IP to update to
+if (-not $Config.NewIP) {
+    Write-Error "No NewIP provided in config or retrieved via -ipcheck."
+    exit 1
+}
 
-# Create Secure Token
-$Secure_Token = $(ConvertTo-SecureString $Config.API_Token -AsPlainText)
+# Insert ZONE_ID into URIs
+$Config.Records_URI = $Config.Records_URI -replace '\{ZONE_ID\}', $Config.ZONE_ID
+$Config.Update_URI = $Config.Update_URI -replace '\{ZONE_ID\}', $Config.ZONE_ID
+
+# Create a Header hashtable for universal compatibility
+$Token = $Config.API_Token
+$Headers = @{
+    "Authorization" = "Bearer $Token"
+}
 
 # Get ID of record to update
-$DNS_Records = Invoke-RestMethod -Uri $Config.Records_URI -Authentication Bearer -Token $Secure_Token
+try {
+    # Added -UseBasicParsing for maximum compatibility
+    $DNS_Records = Invoke-RestMethod -Uri $Config.Records_URI -Headers $Headers -UseBasicParsing -ErrorAction Stop
+}
+catch {
+    Write-Error "Failed to fetch DNS Records. API returned: $_"
+    exit 2
+}
 
-if ($DNS_Records) {
-    $Record = $DNS_Records.result | Where-Object { $_.type -eq $Config.Record_Type -and $_.name -eq $Config.Domain_Name }
+if ($DNS_Records -and $DNS_Records.result) {
+    # Filter matching record (using .Where() extension for safety and performance)
+    $Record = @($DNS_Records.result).Where({ $_.type -eq $Config.Record_Type -and $_.name -eq $Config.Domain_Name })[0]
+
     if ($Record) {
-        $Record_ID = $Record | Select-Object -ExpandProperty id
+        $Record_ID = $Record.id
 
-        # Check for changes
-        $changes =
-        $Record.name -ne $Config.Domain_Name -or
-        $Record.ttl -ne $Config.Record_TTL -or
-        $Record.type -ne $Config.Record_Type -or
-        $Record.comment -ne $Config.Record_Comment -or
-        $Record.content -ne $Config.NewIP -or
-        $Record.proxied -ne $Config.Record_Proxied
+        # Check if the IP or other critical fields have changed
+        $changes = $Record.name -ne $Config.Domain_Name -or
+                   $Record.ttl -ne $Config.Record_TTL -or
+                   $Record.type -ne $Config.Record_Type -or
+                   $Record.comment -ne $Config.Record_Comment -or
+                   $Record.content -ne $Config.NewIP -or
+                   $Record.proxied -ne $Config.Record_Proxied
 
         # Stop script if no changes detected
         if (-not $changes) {
-            Write-Host "No changes detected. Exiting."
+            Write-Host "No changes detected. DNS is up to date ($($Record.content)). Exiting."
             exit 0
         }
-        
-        # Insert Record_ID
-        $Update_URI = $Config.Update_URI -replace '{Record_ID}', $Record_ID
+
+        # Insert Record_ID into Update URI
+        $Update_URI = $Config.Update_URI -replace '\{Record_ID\}', $Record_ID
 
         # Create body for PATCH request
         $body = @{
@@ -69,15 +91,24 @@ if ($DNS_Records) {
             proxied = $Config.Record_Proxied
         } | ConvertTo-Json -Depth 3
 
-        $Update_Result = Invoke-WebRequest -Uri $Update_URI -Authentication Bearer -Token $Secure_Token -Method Patch -ContentType 'application/json' -Body $body
-        Write-Host $Update_Result
+        # Execute the update
+        try {
+            Write-Host "Updating DNS record $Config.Domain_Name to IP $Config.NewIP..."
+            # FIX: Switched from Invoke-WebRequest to Invoke-RestMethod & added -UseBasicParsing
+            $Update_Result = Invoke-RestMethod -Uri $Update_URI -Headers $Headers -Method Patch -ContentType 'application/json' -Body $body -UseBasicParsing -ErrorAction Stop
+            Write-Host "Update successful! Response content: $Update_Result"
+        }
+        catch {
+            Write-Error "Failed to update DNS Record. API response: $_"
+            exit 3
+        }
     }
     else {
-        Write-Error "No matching $Config.Record_Type Record found."
+        Write-Error "No matching '$($Config.Record_Type)' record found for '$($Config.Domain_Name)'."
         exit 3
     }
 }
 else {
-    Write-Error "No Records fetched."
+    Write-Error "No records found in the API response."
     exit 2
 }
