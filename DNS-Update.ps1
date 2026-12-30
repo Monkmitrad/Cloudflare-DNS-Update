@@ -32,7 +32,7 @@ if ($ipcheck) {
     }
 }
 
-# Ensure we actually have an IP to update to
+# Ensure we actually have an IP to compare/update to
 if (-not $Config.NewIP) {
     Write-Error "No NewIP provided in config or retrieved via -ipcheck."
     exit 1
@@ -64,17 +64,12 @@ if ($DNS_Records -and $DNS_Records.result) {
     if ($Record) {
         $Record_ID = $Record.id
 
-        # Check if the IP or other critical fields have changed
-        $changes = $Record.name -ne $Config.Domain_Name -or
-                   $Record.ttl -ne $Config.Record_TTL -or
-                   $Record.type -ne $Config.Record_Type -or
-                   $Record.comment -ne $Config.Record_Comment -or
-                   $Record.content -ne $Config.NewIP -or
-                   $Record.proxied -ne $Config.Record_Proxied
+        # STRICT IP CHECK: Is the live DNS IP different from our current Public IP?
+        $ipChanged = $Record.content -ne $Config.NewIP
 
-        # Stop script if no changes detected
-        if (-not $changes) {
-            Write-Host "No changes detected. DNS is up to date ($($Record.content)). Exiting."
+        # Stop script if the IP has NOT changed
+        if (-not $ipChanged) {
+            Write-Host "Public IP ($($Record.content)) has not changed. No update or notification required. Exiting."
             exit 0
         }
 
@@ -91,14 +86,13 @@ if ($DNS_Records -and $DNS_Records.result) {
             proxied = $Config.Record_Proxied
         } | ConvertTo-Json -Depth 3
 
-        # FIX: Instantiate the strongly-typed objects required by MailKit/MimeKit
+        # Instantiate the strongly-typed objects required by MailKit/MimeKit
         $FromAddress = [MimeKit.MailboxAddress]::new($Config.Email_From, $Config.Email_From)
         
         $RecipientList = [MimeKit.InternetAddressList]::new()
         $RecipientList.Add([MimeKit.MailboxAddress]::new($Config.Email_To, $Config.Email_To))
 
         # Set up Email Notification parameters (Compatible with Send-MailKitMessage v3.x)
-        # Replaced From with -From (MailboxAddress) and To with -RecipientList (InternetAddressList)
         $smtpParams = @{
             SMTPServer    = $Config.SMTP_Server
             Port          = $Config.SMTP_Port
@@ -107,11 +101,11 @@ if ($DNS_Records -and $DNS_Records.result) {
             RecipientList = $RecipientList
         }
 
-        # Execute the update
+        # Execute the update (Only runs when IP has changed)
         try {
-            Write-Host "Updating DNS record $Config.Domain_Name to IP $Config.NewIP..."
+            Write-Host "IP Change detected! Updating DNS record $Config.Domain_Name from $($Record.content) to $Config.NewIP..."
             
-            # Using Invoke-RestMethod with explicitly encoded JSON body to satisfy PowerShell 5.1
+            # Encoded JSON body to satisfy PowerShell 5.1
             $encodedBody = [System.Text.Encoding]::UTF8.GetBytes($body)
             $Update_Result = Invoke-RestMethod -Uri $Update_URI -Headers $Headers -Method Patch -ContentType 'application/json; charset=utf-8' -Body $encodedBody -UseBasicParsing -ErrorAction Stop
             Write-Host "Update successful! Response content: $Update_Result"
@@ -123,6 +117,7 @@ if ($DNS_Records -and $DNS_Records.result) {
             $smtpParams.TextBody = $EmailBody
             
             Send-MailKitMessage @smtpParams
+            Write-Host "Success email notification sent."
         }
         catch {
             Write-Error "Failed to update DNS Record. API response: $_"
