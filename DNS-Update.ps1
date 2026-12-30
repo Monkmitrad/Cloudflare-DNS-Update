@@ -38,7 +38,7 @@ if (-not $Config.NewIP) {
     exit 1
 }
 
-# Insert ZONE_ID into URIs (Using clean single-quotes for regex safety)
+# Insert ZONE_ID into URIs
 $Config.Records_URI = $Config.Records_URI -replace '\{ZONE_ID\}', $Config.ZONE_ID
 $Config.Update_URI = $Config.Update_URI -replace '\{ZONE_ID\}', $Config.ZONE_ID
 
@@ -50,7 +50,6 @@ $Headers = @{
 
 # Get ID of record to update
 try {
-    # Added -UseBasicParsing for maximum compatibility
     $DNS_Records = Invoke-RestMethod -Uri $Config.Records_URI -Headers $Headers -UseBasicParsing -ErrorAction Stop
 }
 catch {
@@ -59,7 +58,7 @@ catch {
 }
 
 if ($DNS_Records -and $DNS_Records.result) {
-    # Filter matching record (using .Where() extension for safety and performance)
+    # Filter matching record
     $Record = @($DNS_Records.result).Where({ $_.type -eq $Config.Record_Type -and $_.name -eq $Config.Domain_Name })[0]
 
     if ($Record) {
@@ -92,35 +91,42 @@ if ($DNS_Records -and $DNS_Records.result) {
             proxied = $Config.Record_Proxied
         } | ConvertTo-Json -Depth 3
 
-        # Set up Email Notification on success or failure
-        # NOTE: Converting string to secure string safely using -Force
+        # FIX: Instantiate the strongly-typed objects required by MailKit/MimeKit
+        $FromAddress = [MimeKit.MailboxAddress]::new($Config.Email_From, $Config.Email_From)
+        
+        $RecipientList = [MimeKit.InternetAddressList]::new()
+        $RecipientList.Add([MimeKit.MailboxAddress]::new($Config.Email_To, $Config.Email_To))
+
+        # Set up Email Notification parameters (Compatible with Send-MailKitMessage v3.x)
+        # Replaced From with -From (MailboxAddress) and To with -RecipientList (InternetAddressList)
         $smtpParams = @{
-            SMTPServer = $Config.SMTP_Server
-            Port       = $Config.SMTP_Port
-            Credential = New-Object System.Management.Automation.PSCredential ($Config.SMTP_Username, (ConvertTo-SecureString $Config.SMTP_Password -AsPlainText -Force))
-            From       = $Config.Email_From
-            To         = $Config.Email_To
+            SMTPServer    = $Config.SMTP_Server
+            Port          = $Config.SMTP_Port
+            Credential    = New-Object System.Management.Automation.PSCredential ($Config.SMTP_Username, (ConvertTo-SecureString $Config.SMTP_Password -AsPlainText -Force))
+            From          = $FromAddress
+            RecipientList = $RecipientList
         }
 
         # Execute the update
         try {
             Write-Host "Updating DNS record $Config.Domain_Name to IP $Config.NewIP..."
-            $Update_Result = Invoke-RestMethod -Uri $Update_URI -Headers $Headers -Method Patch -ContentType 'application/json' -Body $body -UseBasicParsing -ErrorAction Stop
+            
+            # Using Invoke-RestMethod with explicitly encoded JSON body to satisfy PowerShell 5.1
+            $encodedBody = [System.Text.Encoding]::UTF8.GetBytes($body)
+            $Update_Result = Invoke-RestMethod -Uri $Update_URI -Headers $Headers -Method Patch -ContentType 'application/json; charset=utf-8' -Body $encodedBody -UseBasicParsing -ErrorAction Stop
             Write-Host "Update successful! Response content: $Update_Result"
 
             # Send Email Notification
             $EmailBody = $Config.Email_Body -replace '\{Domain_Name\}', $Config.Domain_Name -replace '\{NewIP\}', $Config.NewIP
             
-            # FIX: Assigned parameters on individual lines to avoid syntax crash
-            $smtpParams.Subject = $Config.Email_Subject
-            $smtpParams.Body = $EmailBody
+            $smtpParams.Subject  = $Config.Email_Subject
+            $smtpParams.TextBody = $EmailBody
             
             Send-MailKitMessage @smtpParams
         }
         catch {
             Write-Error "Failed to update DNS Record. API response: $_"
 
-            # FIX: Extract actual error details safely from the automatic variable '$_'
             $ErrorDetails = $_.Exception.Message
             if ($_.Exception -and $null -ne $_.Exception.InnerException) {
                 $ErrorDetails += " | " + $_.Exception.InnerException.Message
@@ -128,8 +134,8 @@ if ($DNS_Records -and $DNS_Records.result) {
 
             # Send Email with failure info
             $EmailBody = "Failed to update DNS record for domain: $($Config.Domain_Name).`n`nError details: $ErrorDetails"
-            $smtpParams.Subject = "Failed to update DNS record: $($Config.Domain_Name)" 
-            $smtpParams.Body = $EmailBody
+            $smtpParams.Subject  = "Failed to update DNS record: $($Config.Domain_Name)" 
+            $smtpParams.TextBody = $EmailBody
             
             Send-MailKitMessage @smtpParams
             exit 3
